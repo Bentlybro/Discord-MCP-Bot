@@ -1,10 +1,22 @@
 from sqlalchemy import Column, String, DateTime, Boolean, Integer, Text, ForeignKey
 from sqlalchemy.ext.declarative import declarative_base
 from sqlalchemy.sql import func
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import secrets
 import string
 import hashlib
+
+
+def _ensure_utc(dt: datetime) -> datetime:
+    """Coerce a possibly-naive datetime to UTC-aware.
+
+    SQLite via aiosqlite strips tzinfo on read, so DateTime columns come
+    back naive even when stored with tz-aware values. Comparing those to
+    tz-aware `now()` raises TypeError on strict backends (Postgres).
+    """
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt
 
 Base = declarative_base()
 
@@ -53,7 +65,7 @@ class AuthorizationCode(Base):
         return hashlib.sha256(code.encode()).hexdigest()
 
     def is_expired(self) -> bool:
-        return datetime.utcnow() > self.expires_at
+        return datetime.now(timezone.utc) > _ensure_utc(self.expires_at)
 
 
 class OAuthToken(Base):
@@ -82,7 +94,7 @@ class OAuthToken(Base):
         return hashlib.sha256(token.encode()).hexdigest()
 
     def is_expired(self) -> bool:
-        return datetime.utcnow() > self.expires_at
+        return datetime.now(timezone.utc) > _ensure_utc(self.expires_at)
 
 class User(Base):
     __tablename__ = "users"
@@ -124,5 +136,5 @@ class User(Base):
 
     def update_usage(self):
         """Update usage statistics"""
-        self.last_used = datetime.utcnow()
+        self.last_used = datetime.now(timezone.utc)
         self.usage_count += 1

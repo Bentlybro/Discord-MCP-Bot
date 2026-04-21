@@ -26,7 +26,14 @@ logger = logging.getLogger(__name__)
 
 class DiscordMCPServer:
     def __init__(self):
-        self.app = FastAPI(title="Discord MCP Server", version="1.0.0")
+        docs_url = "/docs" if settings.enable_docs else None
+        redoc_url = "/redoc" if settings.enable_docs else None
+        self.app = FastAPI(
+            title="Discord MCP Server",
+            version="1.0.0",
+            docs_url=docs_url,
+            redoc_url=redoc_url,
+        )
         self.discord_bot = DiscordBot()
         self.mcp_handler = MCPProtocolHandler(self.discord_bot)
 

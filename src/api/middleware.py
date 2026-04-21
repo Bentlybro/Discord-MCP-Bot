@@ -70,8 +70,8 @@ async def verify_bearer_token(credentials: HTTPAuthorizationCredentials) -> str:
     # Fall back to API key authentication
     user = await db.get_user_by_api_key(token)
     if user:
-        # Update usage stats for API key
-        await db.update_user_usage(token)
+        # Update usage stats for API key (pass user.id to avoid re-hashing)
+        await db.update_user_usage(user.id)
         return user.discord_user_id
 
     # Neither worked

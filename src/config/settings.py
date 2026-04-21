@@ -23,6 +23,10 @@ class Settings:
         self.oauth_refresh_token_expiry_days = int(os.getenv("OAUTH_REFRESH_TOKEN_EXPIRY_DAYS", "30"))
         self.oauth_code_expiry_minutes = int(os.getenv("OAUTH_CODE_EXPIRY_MINUTES", "10"))
 
+        # API docs (Swagger/ReDoc). Disable in production to reduce recon surface
+        # for attackers probing the OAuth endpoints.
+        self.enable_docs = os.getenv("ENABLE_DOCS", "true").lower() in ("1", "true", "yes")
+
     def _parse_ids(self, ids_string: str) -> List[int]:
         if not ids_string:
             return []

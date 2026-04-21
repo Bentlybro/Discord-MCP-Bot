@@ -8,7 +8,7 @@ import json
 import logging
 from datetime import datetime, timedelta, timezone
 from typing import Optional, List
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlparse
 from pathlib import Path
 import secrets
 
@@ -22,6 +22,36 @@ from ..database.database import db
 from ..database.models import OAuthClient, AuthorizationCode, OAuthToken
 
 logger = logging.getLogger(__name__)
+
+
+def is_safe_redirect_uri(redirect_uri: str) -> bool:
+    """
+    Check if a redirect URI is safe per OAuth 2.1: must be HTTPS or a loopback
+    URL (http://localhost[:port]/... or http://127.0.0.1[:port]/...).
+
+    Prevents an attacker from registering an http://evil.com redirect and
+    phishing auth codes via the open /register endpoint.
+    """
+    try:
+        parsed = urlparse(redirect_uri)
+    except ValueError:
+        return False
+
+    if parsed.scheme == "https":
+        return True
+
+    if parsed.scheme == "http":
+        hostname = (parsed.hostname or "").lower()
+        if hostname in ("localhost", "127.0.0.1", "::1"):
+            return True
+
+    # Native app custom schemes (e.g. claude://, cursor://) are also valid for
+    # installed MCP clients per OAuth 2.1 §8.4.2 — allow any custom scheme
+    # that isn't http/https/javascript/file/data.
+    if parsed.scheme and parsed.scheme not in ("http", "https", "javascript", "file", "data"):
+        return True
+
+    return False
 
 
 async def validate_redirect_uri(client_id: str, redirect_uri: Optional[str]) -> bool:
@@ -93,7 +123,7 @@ async def authorization_server_metadata():
         "response_modes_supported": ["query"],
         "grant_types_supported": ["authorization_code", "refresh_token"],
         "token_endpoint_auth_methods_supported": ["none", "client_secret_post"],
-        "code_challenge_methods_supported": ["S256", "plain"],
+        "code_challenge_methods_supported": ["S256"],
         "service_documentation": f"{base_url}/docs",
         "scopes_supported": ["mcp:tools", "mcp:read", "mcp:write"]
     }
@@ -116,6 +146,25 @@ async def register_client(request: Request):
 
     client_name = body.get("client_name", "Unknown Client")
     redirect_uris = body.get("redirect_uris", [])
+
+    # Validate redirect URIs: must be HTTPS, loopback http, or a native-app
+    # custom scheme. This is what stops an attacker from registering an
+    # http://evil.com redirect and phishing auth codes through our open
+    # dynamic-registration endpoint.
+    if not isinstance(redirect_uris, list):
+        return JSONResponse(
+            {"error": "invalid_redirect_uri", "error_description": "redirect_uris must be a list"},
+            status_code=400
+        )
+    for uri in redirect_uris:
+        if not isinstance(uri, str) or not is_safe_redirect_uri(uri):
+            return JSONResponse(
+                {
+                    "error": "invalid_redirect_uri",
+                    "error_description": f"redirect_uri {uri!r} must be HTTPS, http loopback, or a native-app scheme"
+                },
+                status_code=400
+            )
 
     # Generate client credentials
     client_id = OAuthClient.generate_client_id()
@@ -160,10 +209,10 @@ async def authorize(
             status_code=400
         )
 
-    # Validate PKCE
-    if code_challenge and code_challenge_method not in ["S256", "plain"]:
+    # Validate PKCE: OAuth 2.1 requires S256 only. `plain` is disallowed.
+    if code_challenge and code_challenge_method != "S256":
         return JSONResponse(
-            {"error": "invalid_request", "error_description": "Invalid code_challenge_method"},
+            {"error": "invalid_request", "error_description": "code_challenge_method must be S256"},
             status_code=400
         )
 
@@ -461,7 +510,7 @@ async def handle_authorization_code_grant(
             status_code=400
         )
 
-    # Validate PKCE
+    # Validate PKCE (OAuth 2.1 §4.1.3: S256 required for public clients)
     if auth_code.code_challenge:
         if not code_verifier:
             return JSONResponse(
@@ -469,12 +518,17 @@ async def handle_authorization_code_grant(
                 status_code=400
             )
 
-        if auth_code.code_challenge_method == "S256":
-            challenge = base64.urlsafe_b64encode(
-                hashlib.sha256(code_verifier.encode()).digest()
-            ).rstrip(b"=").decode()
-        else:
-            challenge = code_verifier
+        if auth_code.code_challenge_method != "S256":
+            # Should never reach here since /authorize rejects non-S256, but
+            # defense in depth for legacy rows if the DB is migrated.
+            return JSONResponse(
+                {"error": "invalid_grant", "error_description": "Only S256 PKCE is supported"},
+                status_code=400
+            )
+
+        challenge = base64.urlsafe_b64encode(
+            hashlib.sha256(code_verifier.encode()).digest()
+        ).rstrip(b"=").decode()
 
         if challenge != auth_code.code_challenge:
             return JSONResponse(
@@ -534,14 +588,15 @@ async def handle_refresh_token_grant(refresh_token: Optional[str]):
             status_code=400
         )
 
-    await db.revoke_token(token_record.id)
-
     new_access_token = OAuthToken.generate_token()
     new_refresh_token = OAuthToken.generate_token()
 
     expires_at = datetime.now(timezone.utc) + timedelta(hours=settings.oauth_token_expiry_hours)
     refresh_expires_at = datetime.now(timezone.utc) + timedelta(days=settings.oauth_refresh_token_expiry_days)
 
+    # Create the new token BEFORE revoking the old one. If the INSERT fails the
+    # client can retry with the same refresh token; otherwise a failed write
+    # would leave them permanently locked out.
     await db.create_oauth_token(
         access_token=new_access_token,
         refresh_token=new_refresh_token,
@@ -551,6 +606,7 @@ async def handle_refresh_token_grant(refresh_token: Optional[str]):
         expires_at=expires_at,
         refresh_expires_at=refresh_expires_at
     )
+    await db.revoke_token(token_record.id)
 
     return {
         "access_token": new_access_token,

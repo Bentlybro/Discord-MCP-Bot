@@ -5,7 +5,7 @@ Handles JSON-RPC requests for the Model Context Protocol.
 import logging
 from typing import Dict, Any, Optional
 
-from .tools import MCP_TOOLS, MCP_SERVER_INFO, MCP_PROTOCOL_VERSION
+from .tools import MCP_TOOLS, MCP_SERVER_INFO, MCP_PROTOCOL_VERSION, MCP_SUPPORTED_VERSIONS
 
 logger = logging.getLogger(__name__)
 
@@ -30,11 +30,22 @@ class MCPProtocolHandler:
             "error": {"code": code, "message": message}
         }
 
-    def _tool_result(self, request_id: Any, data: Any) -> Dict[str, Any]:
+    def _tool_result(self, request_id: Any, data: Any, is_error: bool = False) -> Dict[str, Any]:
         """Build a tool call result response"""
         return self._success_response(request_id, {
-            "content": [{"type": "text", "text": str(data)}]
+            "content": [{"type": "text", "text": str(data)}],
+            "isError": is_error,
         })
+
+    @staticmethod
+    def _coerce_int(args: dict, key: str) -> int:
+        """Coerce a tool argument to int, raising ValueError with a clean message."""
+        if key not in args:
+            raise ValueError(f"Missing required parameter '{key}'")
+        try:
+            return int(args[key])
+        except (TypeError, ValueError):
+            raise ValueError(f"Parameter '{key}' must be an integer, got {args[key]!r}")
 
     async def handle_request(self, request: Dict[str, Any], requesting_user_id: Optional[str] = None) -> Dict[str, Any]:
         """Handle incoming MCP protocol requests"""
@@ -43,7 +54,7 @@ class MCPProtocolHandler:
 
         try:
             if method == "initialize":
-                return self._handle_initialize(request_id)
+                return self._handle_initialize(request, request_id)
             elif method == "tools/list":
                 return self._handle_tools_list(request_id)
             elif method == "tools/call":
@@ -54,15 +65,36 @@ class MCPProtocolHandler:
                 logger.warning(f"Unknown method: {method}")
                 return self._error_response(request_id, -32601, f"Unknown method: {method}")
         except Exception as e:
-            logger.error(f"Error handling MCP request: {e}")
-            return self._error_response(request_id, -32603, f"Internal error: {str(e)}")
+            # Log full detail server-side, return generic message to the client
+            # so we don't leak stack traces or internal state.
+            logger.error(f"Error handling MCP request: {e}", exc_info=True)
+            return self._error_response(request_id, -32603, "Internal error")
 
-    def _handle_initialize(self, request_id: Any) -> Dict[str, Any]:
-        """Handle MCP initialize request"""
+    def _handle_initialize(self, request: Dict[str, Any], request_id: Any) -> Dict[str, Any]:
+        """Handle MCP initialize request.
+
+        Per spec: if the client requests a version we support, echo it back.
+        Otherwise return the latest version we support.
+        """
+        requested = None
+        params = request.get("params")
+        if isinstance(params, dict):
+            requested = params.get("protocolVersion")
+
+        if requested in MCP_SUPPORTED_VERSIONS:
+            negotiated = requested
+        else:
+            negotiated = MCP_PROTOCOL_VERSION
+
         return self._success_response(request_id, {
-            "protocolVersion": MCP_PROTOCOL_VERSION,
+            "protocolVersion": negotiated,
             "capabilities": {"tools": {}},
-            "serverInfo": MCP_SERVER_INFO
+            "serverInfo": MCP_SERVER_INFO,
+            "instructions": (
+                "Discord MCP server. Call list_discord_channels first to discover "
+                "channel IDs before reading messages. For server-wide activity, "
+                "start with get_guild_activity_summary."
+            ),
         })
 
     def _handle_tools_list(self, request_id: Any) -> Dict[str, Any]:
@@ -70,19 +102,33 @@ class MCPProtocolHandler:
         return self._success_response(request_id, {"tools": MCP_TOOLS})
 
     async def _handle_tools_call(self, request: Dict[str, Any], requesting_user_id: Optional[str] = None) -> Dict[str, Any]:
-        """Handle MCP tools/call request"""
+        """Handle MCP tools/call request.
+
+        Tool-execution errors are returned as tool results with isError=true
+        (per MCP spec) rather than JSON-RPC protocol errors, so the model can
+        see and react to them.
+        """
         request_id = request.get("id")
-        tool_name = request["params"]["name"]
-        args = request["params"].get("arguments", {})
+        try:
+            tool_name = request["params"]["name"]
+        except (KeyError, TypeError):
+            return self._error_response(request_id, -32602, "Missing tool name")
+        args = request["params"].get("arguments", {}) or {}
         logger.info(f"Tool call: {tool_name}")
 
-        # Dispatch to appropriate handler
         handler = self._get_tool_handler(tool_name)
-        if handler:
+        if handler is None:
+            return self._tool_result(request_id, f"Unknown tool: {tool_name}", is_error=True)
+
+        try:
             result = await handler(args, requesting_user_id)
             return self._tool_result(request_id, result)
-        else:
-            return self._error_response(request_id, -32602, f"Unknown tool: {tool_name}")
+        except ValueError as e:
+            # Bad arguments — surface to the model as a tool error so it can retry.
+            return self._tool_result(request_id, str(e), is_error=True)
+        except Exception as e:
+            logger.error(f"Tool '{tool_name}' failed: {e}", exc_info=True)
+            return self._tool_result(request_id, "Tool execution failed", is_error=True)
 
     def _get_tool_handler(self, tool_name: str):
         """Get the handler function for a tool"""
@@ -119,28 +165,28 @@ class MCPProtocolHandler:
     # Tool handlers
     async def _handle_get_messages(self, args: dict, user_id: str):
         return await self.discord_bot.get_messages(
-            int(args["channel_id"]),
+            self._coerce_int(args, "channel_id"),
             args.get("limit", 10),
             args.get("before_message_id")
         )
 
     async def _handle_search_messages(self, args: dict, user_id: str):
         return await self.discord_bot.search_messages(
-            int(args["channel_id"]),
+            self._coerce_int(args, "channel_id"),
             args["query"],
             args.get("limit", 10)
         )
 
     async def _handle_search_guild_messages(self, args: dict, user_id: str):
         return await self.discord_bot.search_guild_messages(
-            int(args["guild_id"]),
+            self._coerce_int(args, "guild_id"),
             args["query"],
             args.get("limit", 50)
         )
 
     async def _handle_get_guild_activity_summary(self, args: dict, user_id: str):
         return await self.discord_bot.get_guild_activity_summary(
-            int(args["guild_id"]),
+            self._coerce_int(args, "guild_id"),
             args.get("hours", 24)
         )
 
@@ -149,13 +195,13 @@ class MCPProtocolHandler:
 
     async def _handle_get_message_by_id(self, args: dict, user_id: str):
         return await self.discord_bot.get_message_by_id(
-            int(args["channel_id"]),
+            self._coerce_int(args, "channel_id"),
             args["message_id"]
         )
 
     async def _handle_trace_reply_chain(self, args: dict, user_id: str):
         return await self.discord_bot.trace_reply_chain(
-            int(args["channel_id"]),
+            self._coerce_int(args, "channel_id"),
             args["message_id"],
             args.get("max_depth", 20)
         )
@@ -164,11 +210,11 @@ class MCPProtocolHandler:
         return self.discord_bot.list_channels()
 
     async def _handle_get_channel_info(self, args: dict, user_id: str):
-        return self.discord_bot.get_channel_info(int(args["channel_id"]))
+        return self.discord_bot.get_channel_info(self._coerce_int(args, "channel_id"))
 
     async def _handle_send_message(self, args: dict, user_id: str):
         return await self.discord_bot.send_message(
-            int(args["channel_id"]),
+            self._coerce_int(args, "channel_id"),
             args["content"],
             args.get("reply_to_message_id"),
             user_id
@@ -176,7 +222,7 @@ class MCPProtocolHandler:
 
     async def _handle_send_file(self, args: dict, user_id: str):
         return await self.discord_bot.send_file(
-            int(args["channel_id"]),
+            self._coerce_int(args, "channel_id"),
             args["filename"],
             args["file_content"],
             args.get("content"),
@@ -187,7 +233,7 @@ class MCPProtocolHandler:
 
     async def _handle_ask_question(self, args: dict, user_id: str):
         return await self.discord_bot.wait_for_reply(
-            int(args["channel_id"]),
+            self._coerce_int(args, "channel_id"),
             args["question"],
             args.get("timeout", 300),
             args.get("target_user_id"),
@@ -196,7 +242,7 @@ class MCPProtocolHandler:
 
     async def _handle_list_guild_users(self, args: dict, user_id: str):
         return await self.discord_bot.list_guild_users(
-            int(args["guild_id"]),
+            self._coerce_int(args, "guild_id"),
             args.get("include_bots", False)
         )
 
@@ -207,12 +253,12 @@ class MCPProtocolHandler:
 
     async def _handle_get_pinned_messages(self, args: dict, user_id: str):
         return await self.discord_bot.get_pinned_messages(
-            int(args["channel_id"])
+            self._coerce_int(args, "channel_id")
         )
 
     async def _handle_get_message_context(self, args: dict, user_id: str):
         return await self.discord_bot.get_message_context(
-            int(args["channel_id"]),
+            self._coerce_int(args, "channel_id"),
             args["message_id"],
             args.get("before_count", 5),
             args.get("after_count", 5)
@@ -220,20 +266,20 @@ class MCPProtocolHandler:
 
     async def _handle_edit_message(self, args: dict, user_id: str):
         return await self.discord_bot.edit_message(
-            int(args["channel_id"]),
+            self._coerce_int(args, "channel_id"),
             args["message_id"],
             args["new_content"]
         )
 
     async def _handle_delete_message(self, args: dict, user_id: str):
         return await self.discord_bot.delete_message(
-            int(args["channel_id"]),
+            self._coerce_int(args, "channel_id"),
             args["message_id"]
         )
 
     async def _handle_create_thread(self, args: dict, user_id: str):
         return await self.discord_bot.create_thread(
-            int(args["channel_id"]),
+            self._coerce_int(args, "channel_id"),
             args["name"],
             args.get("message_id"),
             args.get("auto_archive_duration", 1440)
@@ -248,7 +294,7 @@ class MCPProtocolHandler:
 
     async def _handle_download_attachment(self, args: dict, user_id: str):
         return await self.discord_bot.download_attachment(
-            int(args["channel_id"]),
+            self._coerce_int(args, "channel_id"),
             args["message_id"],
             args.get("attachment_index", 0)
         )

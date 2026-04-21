@@ -1,19 +1,24 @@
-from fastapi import Security, Request, Response
+from fastapi import HTTPException, Security, Request, Response
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
-from fastapi.responses import StreamingResponse
 import logging
 import json
+from typing import Any, List, Union
 
-from .middleware import verify_api_key
+from .middleware import verify_api_key, get_www_authenticate_header
 
 logger = logging.getLogger(__name__)
+
+
+def _is_notification(msg: dict) -> bool:
+    """A JSON-RPC notification is a request with no `id` field."""
+    return isinstance(msg, dict) and "id" not in msg
+
 
 class APIRoutes:
     def __init__(self, app, discord_bot, mcp_handler):
         self.app = app
         self.discord_bot = discord_bot
         self.mcp_handler = mcp_handler
-        self.security = HTTPBearer()
         self._setup_routes()
 
     def _setup_routes(self):
@@ -37,19 +42,23 @@ class APIRoutes:
         @self.app.get("/mcp", summary="MCP SSE Endpoint")
         async def mcp_sse_endpoint(
             request: Request,
-            credentials: HTTPAuthorizationCredentials = Security(HTTPBearer())
+            credentials: HTTPAuthorizationCredentials = Security(HTTPBearer(auto_error=False))
         ):
             """Handle MCP SSE streaming endpoint (optional GET support)"""
-            try:
-                # Verify API key
-                user_id = await verify_api_key(credentials)
+            if not credentials:
+                raise HTTPException(
+                    status_code=401,
+                    detail="Authorization required",
+                    headers={"WWW-Authenticate": get_www_authenticate_header()}
+                )
 
-                # Validate Origin header for security
+            try:
+                await verify_api_key(credentials)
+
                 origin = request.headers.get("origin")
                 if origin:
                     logger.info(f"MCP GET request from origin: {origin}")
 
-                # Check Accept header
                 accept = request.headers.get("accept", "")
                 if "text/event-stream" not in accept:
                     return Response(
@@ -58,57 +67,97 @@ class APIRoutes:
                         headers={"Allow": "POST"}
                     )
 
-                # For now, return 405 as SSE streaming is optional
-                # You can implement full SSE support later if needed
                 return Response(
                     content="SSE streaming not implemented - use POST for requests",
                     status_code=405,
                     headers={"Allow": "POST"}
                 )
+            except HTTPException:
+                raise
             except Exception as e:
                 logger.error(f"MCP SSE handler error: {e}", exc_info=True)
-                return Response(content="Authentication failed", status_code=403)
+                return Response(content="Internal server error", status_code=500)
 
         @self.app.post("/mcp", summary="MCP Protocol Handler")
-        async def mcp_handler(
-            mcp_request: dict,
+        async def mcp_handler_route(
+            mcp_request: Union[dict, List[dict]],
             request: Request,
-            credentials: HTTPAuthorizationCredentials = Security(HTTPBearer())
+            credentials: HTTPAuthorizationCredentials = Security(HTTPBearer(auto_error=False))
         ):
-            """Handle MCP protocol requests with user authentication"""
+            """Handle MCP protocol requests with user authentication.
+
+            Supports both single JSON-RPC requests and batched request arrays
+            (per MCP 2024-11-05 / 2025-03-26 Streamable HTTP transport).
+            """
+            if not credentials:
+                raise HTTPException(
+                    status_code=401,
+                    detail="Authorization required",
+                    headers={"WWW-Authenticate": get_www_authenticate_header()}
+                )
+
             try:
-                # Verify API key
                 user_id = await verify_api_key(credentials)
 
-                # Log request concisely without sensitive user identifiers
-                method = mcp_request.get('method', 'unknown')
-                logger.info(f"MCP request: {method}")
+                # Batch request — iterate, run each, return array of non-notification
+                # responses. If all entries are notifications, return 202 no-body.
+                if isinstance(mcp_request, list):
+                    if not mcp_request:
+                        return Response(
+                            content=json.dumps({
+                                "jsonrpc": "2.0",
+                                "id": None,
+                                "error": {"code": -32600, "message": "Empty batch"}
+                            }),
+                            status_code=400,
+                            media_type="application/json"
+                        )
 
-                # Handle the MCP request
-                response_data = await self.mcp_handler.handle_request(mcp_request, user_id)
+                    responses: List[Any] = []
+                    for item in mcp_request:
+                        if not isinstance(item, dict):
+                            continue
+                        method = item.get("method", "unknown")
+                        logger.info(f"MCP batch item: {method}")
+                        result = await self.mcp_handler.handle_request(item, user_id)
+                        if not _is_notification(item):
+                            responses.append(result)
 
-                # Check if this is a notification (no id field) - return 202
-                if "id" not in mcp_request or mcp_request.get("method") == "notifications/initialized":
+                    if not responses:
+                        # Entire batch was notifications
+                        return Response(status_code=202)
                     return Response(
-                        content=json.dumps(response_data),
-                        status_code=202,
+                        content=json.dumps(responses),
+                        status_code=200,
                         media_type="application/json"
                     )
 
-                # Regular request - return 200
+                # Single request
+                method = mcp_request.get('method', 'unknown')
+                logger.info(f"MCP request: {method}")
+
+                response_data = await self.mcp_handler.handle_request(mcp_request, user_id)
+
+                # Notifications: spec says 202 Accepted with no body.
+                if _is_notification(mcp_request) or method == "notifications/initialized":
+                    return Response(status_code=202)
+
                 return response_data
 
+            except HTTPException:
+                raise
             except Exception as e:
                 logger.error(f"MCP handler error: {e}", exc_info=True)
-                # Return proper JSON-RPC error with generic message to avoid exposing internals
+                # JSON-RPC-shaped error with a generic message. HTTP 200 because
+                # JSON-RPC errors are carried in the body, not the status code.
+                req_id = mcp_request.get("id") if isinstance(mcp_request, dict) else None
                 error_response = {
                     "jsonrpc": "2.0",
-                    "id": mcp_request.get("id"),
+                    "id": req_id,
                     "error": {"code": -32603, "message": "Internal server error"}
                 }
                 return Response(
                     content=json.dumps(error_response),
-                    status_code=200,  # JSON-RPC errors still use 200
+                    status_code=200,
                     media_type="application/json"
                 )
-

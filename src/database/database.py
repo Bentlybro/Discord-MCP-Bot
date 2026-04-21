@@ -4,7 +4,7 @@ from sqlalchemy.ext.asyncio import create_async_engine, AsyncSession, async_sess
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy import select
 from typing import Optional, List, Dict, Any
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import logging
 import os
 
@@ -14,6 +14,15 @@ logger = logging.getLogger(__name__)
 
 # In-memory store for pending OAuth authorizations (short-lived)
 _pending_auths: Dict[str, Dict[str, Any]] = {}
+_PENDING_AUTH_TTL = timedelta(minutes=15)
+
+
+def _prune_pending_auths():
+    """Remove expired pending auth entries to cap memory growth."""
+    cutoff = datetime.now(timezone.utc) - _PENDING_AUTH_TTL
+    stale = [k for k, v in _pending_auths.items() if v["created_at"] < cutoff]
+    for k in stale:
+        _pending_auths.pop(k, None)
 
 class Database:
     def __init__(self, database_url: str = "sqlite+aiosqlite:///db/discord_mcp.db"):
@@ -111,14 +120,12 @@ class Database:
 
             return None
 
-    async def update_user_usage(self, api_key: str):
-        """Update user usage statistics"""
-        # Get user by API key (which hashes internally)
-        user = await self.get_user_by_api_key(api_key)
-        if user:
-            async with self.async_session() as session:
-                # Merge the user object into this session
-                user = await session.merge(user)
+    async def update_user_usage(self, user_id: int):
+        """Update user usage statistics by user id (avoids re-hashing the API key)"""
+        async with self.async_session() as session:
+            result = await session.execute(select(User).where(User.id == user_id))
+            user = result.scalar_one_or_none()
+            if user:
                 user.update_usage()
                 await session.commit()
 
@@ -216,6 +223,7 @@ class Database:
         original_state: Optional[str]
     ):
         """Store pending authorization request"""
+        _prune_pending_auths()
         _pending_auths[auth_state] = {
             "client_id": client_id,
             "redirect_uri": redirect_uri,
@@ -227,8 +235,14 @@ class Database:
         }
 
     async def get_pending_auth(self, auth_state: str) -> Optional[Dict[str, Any]]:
-        """Get pending authorization request"""
-        return _pending_auths.get(auth_state)
+        """Get pending authorization request (returns None if expired)"""
+        entry = _pending_auths.get(auth_state)
+        if not entry:
+            return None
+        if datetime.now(timezone.utc) - entry["created_at"] > _PENDING_AUTH_TTL:
+            _pending_auths.pop(auth_state, None)
+            return None
+        return entry
 
     async def delete_pending_auth(self, auth_state: str):
         """Delete pending authorization request"""
