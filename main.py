@@ -1,75 +1,51 @@
+"""Entry point: runs the Discord bot and the MCP/OAuth HTTP server in one process."""
 import asyncio
 import logging
-from pathlib import Path
-from fastapi import FastAPI
-from fastapi.staticfiles import StaticFiles
+
 import uvicorn
 
-from src.discord_bot.bot import DiscordBot
-from src.mcp.protocol import MCPProtocolHandler
-from src.api.routes import APIRoutes
-from src.api.middleware import MiddlewareSetup
-from src.api.oauth import router as oauth_router
+from src.app import create_app
 from src.config.settings import settings
+from src.database.core import init_db
+from src.database.maintenance import run_periodically
+from src.discord_bot.client import DiscordBot
 
-# Configure logging - concise format
-logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s - %(levelname)s - %(message)s'
-)
-
-# Reduce noise from uvicorn access logs
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 logging.getLogger("uvicorn.access").setLevel(logging.WARNING)
+logger = logging.getLogger("discord_mcp")
 
-logger = logging.getLogger(__name__)
-
-
-class DiscordMCPServer:
-    def __init__(self):
-        self.app = FastAPI(title="Discord MCP Server", version="1.0.0")
-        self.discord_bot = DiscordBot()
-        self.mcp_handler = MCPProtocolHandler(self.discord_bot)
-
-        # Setup middleware and routes
-        self.middleware_setup = MiddlewareSetup(self.app)
-        self.api_routes = APIRoutes(self.app, self.discord_bot, self.mcp_handler)
-
-        # Register OAuth routes
-        self.app.include_router(oauth_router)
-
-        # Mount static files for OAuth pages
-        static_dir = Path(__file__).parent / "src" / "static"
-        if static_dir.exists():
-            self.app.mount("/static", StaticFiles(directory=str(static_dir)), name="static")
-
-    async def run_discord_bot(self):
-        """Run the Discord bot"""
-        await self.discord_bot.start()
-
-    async def run_api_server(self):
-        """Run the FastAPI server"""
-        config = uvicorn.Config(
-            self.app,
-            host=settings.api_host,
-            port=settings.api_port,
-            log_level="info",
-            access_log=False  # Disable access logs
-        )
-        server = uvicorn.Server(config)
-        await server.serve()
-
-    async def start(self):
-        """Start both Discord bot and API server"""
-        logger.info("Starting Discord MCP Bot...")
-
-        await asyncio.gather(
-            self.run_discord_bot(),
-            self.run_api_server()
-        )
 
 async def main():
-    server = DiscordMCPServer()
-    await server.start()
+    settings.validate()
+    await init_db()
+
+    bot = DiscordBot()
+    server = uvicorn.Server(uvicorn.Config(
+        create_app(bot),
+        host=settings.api_host,
+        port=settings.api_port,
+        proxy_headers=True,
+        forwarded_allow_ips=settings.forwarded_allow_ips,
+        server_header=False,
+        access_log=False,
+        log_level="info",
+    ))
+
+    logger.info(f"Starting Discord MCP server at {settings.mcp_resource_url}")
+    bot_task = asyncio.create_task(bot.start(), name="discord")
+    web_task = asyncio.create_task(server.serve(), name="http")
+    cleanup_task = asyncio.create_task(run_periodically(), name="cleanup")
+    done, _ = await asyncio.wait({bot_task, web_task}, return_when=asyncio.FIRST_COMPLETED)
+
+    # If either half stops (crash or shutdown), stop the other so a supervisor can restart us cleanly.
+    server.should_exit = True
+    cleanup_task.cancel()
+    await bot.close()
+    await asyncio.gather(bot_task, web_task, return_exceptions=True)
+    for task in done:
+        if task.exception():
+            raise task.exception()
+
 
 if __name__ == "__main__":
     asyncio.run(main())
