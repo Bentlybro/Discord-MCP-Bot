@@ -1,0 +1,37 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Authorize access · Discord MCP</title>
+    <link rel="stylesheet" href="/static/css/auth.css">
+</head>
+<body>
+    <main class="container">
+        <div class="icon" aria-hidden="true">🔐</div>
+        <h1>Authorize access</h1>
+        <p class="username">Signed in as {{ username }}</p>
+
+        <p class="message">
+            An app calling itself <strong class="client">{{ client_name }}</strong> <span class="unverified">(name not verified)</span>
+            wants to use the Discord MCP bot on your behalf.
+            It will be able to read channels you can see, and post, create threads and react as your agent.
+        </p>
+
+        <div class="redirect {% if not redirect.local %}redirect-remote{% endif %}">
+            You'll be sent back to <strong>{{ redirect.display }}</strong>
+            {% if not redirect.local %}
+            <p class="warning">This is a website, not an app on your computer. Only continue if you started this connection yourself.</p>
+            {% endif %}
+        </div>
+
+        <form method="post" action="/authorize/consent" class="actions">
+            <input type="hidden" name="consent_id" value="{{ consent_id }}">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            <button type="submit" name="decision" value="deny" class="secondary">Deny</button>
+            <button type="submit" name="decision" value="allow">Allow</button>
+        </form>
+        <p class="hint">Didn't start this? Click Deny. You can sign out all agents any time with <code>/mcp logout</code>.</p>
+    </main>
+</body>
+</html>

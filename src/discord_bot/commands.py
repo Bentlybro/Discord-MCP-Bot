@@ -1,237 +1,128 @@
 """
-Discord slash command handlers.
-Handles user registration, API key management, and status commands.
+Slash commands.
+
+  /mcp connect | status | logout     for everyone (replies are ephemeral)
+  /mcp-admin users | disable | enable  server administrators only
 """
-import discord
 import logging
-from discord.ext import commands
+
+import discord
+from discord import app_commands
 
 from ..config.settings import settings
-from ..database.database import db
+from ..database import oauth as oauth_repo
+from ..database import users as user_repo
+from .access import is_guild_allowed
 
 logger = logging.getLogger(__name__)
 
 
-def setup_commands(bot: commands.Bot):
-    """Register all slash commands on the bot"""
-
-    @bot.tree.command(name="register", description="Register for MCP API access")
-    async def register_command(interaction: discord.Interaction):
-        await handle_register(interaction)
-
-    @bot.tree.command(name="apikey", description="Get or regenerate your API key")
-    async def apikey_command(interaction: discord.Interaction):
-        await handle_apikey(interaction)
-
-    @bot.tree.command(name="status", description="Check your account status")
-    async def status_command(interaction: discord.Interaction):
-        await handle_status(interaction)
-
-    @bot.tree.command(name="users", description="List all registered users (admin only)")
-    async def users_command(interaction: discord.Interaction):
-        await handle_users(interaction)
+def _connect_instructions() -> str:
+    url = settings.mcp_resource_url
+    return (
+        f"**Claude Code**\n```bash\nclaude mcp add --transport http discord {url}\n```\n"
+        "Then run `/mcp` in Claude Code and choose **Authenticate**. You'll log in with Discord.\n\n"
+        f"**Claude Desktop / claude.ai:** Settings → Connectors → Add custom connector → `{url}`\n"
+        f"**Other MCP clients:** add a remote (Streamable HTTP) server at `{url}`; OAuth is discovered automatically."
+    )
 
 
-async def handle_register(interaction: discord.Interaction):
-    """Handle /register command"""
-    try:
-        user_id = str(interaction.user.id)
-        username = str(interaction.user)
+async def _reply(interaction: discord.Interaction, text: str):
+    await interaction.response.send_message(text[:2000], ephemeral=True)
 
-        # Check if user already exists
-        existing_user = await db.get_user_by_discord_id(user_id)
-        if existing_user:
-            server_url = settings.public_domain
-            await interaction.response.send_message(
-                f"""✅ **You're already registered!**
 
-**To connect with Claude Code or Claude Desktop:**
-```bash
-claude mcp add --transport http discord-mcp-bot {server_url}/mcp
-```
-Then select "Authenticate" when prompted - you'll log in with Discord.
+mcp = app_commands.Group(name="mcp", description="Connect AI agents to this Discord server")
 
-Use `/apikey` if you need an API key for manual authentication.""",
-                ephemeral=True
-            )
-            return
 
-        # Create new user (returns tuple of user and plaintext key)
-        user, plaintext_api_key = await db.create_user(user_id, username)
+@mcp.command(name="connect", description="How to connect Claude Code or another MCP client")
+async def connect(interaction: discord.Interaction):
+    await _reply(interaction, "🔌 **Connect an AI agent**\n\n" + _connect_instructions())
 
-        # Create connection instructions
-        server_url = settings.public_domain
 
-        instructions = f"""🎉 **Registration Successful!**
+@mcp.command(name="status", description="Your MCP account status")
+async def status(interaction: discord.Interaction):
+    user = await user_repo.get_by_discord_id(str(interaction.user.id))
+    if not user:
+        await _reply(interaction, "You haven't connected an agent yet.\n\n" + _connect_instructions())
+        return
+    last_used = user.last_used.strftime("%Y-%m-%d %H:%M UTC") if user.last_used else "never"
+    await _reply(
+        interaction,
+        f"📊 **MCP status**\n"
+        f"**Access:** {'✅ active' if user.is_active else '❌ disabled'}\n"
+        f"**First login:** {user.created_at:%Y-%m-%d}\n"
+        f"**Last request:** {last_used}\n"
+        f"**Requests:** {user.usage_count or 0}",
+    )
 
-**To connect with Claude Code:**
-```bash
-claude mcp add --transport http discord-mcp-bot {server_url}/mcp
-```
-Then select **"Authenticate"** - you'll log in with Discord automatically!
 
-**To connect with Claude Desktop:**
-Settings → Connectors → Add custom connector → `{server_url}/mcp`
+@mcp.command(name="logout", description="Sign out every connected agent (revokes all your tokens)")
+async def logout(interaction: discord.Interaction):
+    user = await user_repo.get_by_discord_id(str(interaction.user.id))
+    revoked = await oauth_repo.revoke_all_for_user(user.id) if user else 0
+    await _reply(interaction, f"🔒 Signed out. Revoked {revoked} active session(s). Re-authenticate from your MCP client to reconnect.")
 
----
-**Backup method (if OAuth doesn't work):**
-||`{plaintext_api_key}`||
-```bash
-claude mcp add --transport http discord-mcp-bot {server_url}/mcp --header "Authorization: Bearer {plaintext_api_key}"
-```
-*Save this now - you won't see it again! Use `/apikey` to generate a new one.*"""
 
-        await interaction.response.send_message(instructions, ephemeral=True)
+@app_commands.guild_only()
+@app_commands.default_permissions(administrator=True)
+class AdminCommands(app_commands.Group):
+    """Admin-only management. Hidden from non-admins by default; re-checked at runtime."""
 
-    except Exception as e:
-        logger.error(f"Registration error: {e}")
-        await interaction.response.send_message(
-            "❌ Registration failed. Please try again later.",
-            ephemeral=True
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        member = interaction.user
+        ok = (
+            interaction.guild is not None
+            and is_guild_allowed(interaction.guild)
+            and isinstance(member, discord.Member)
+            and member.guild_permissions.administrator
         )
+        if not ok:
+            await _reply(interaction, "❌ Administrators only.")
+        return ok
 
-
-async def handle_apikey(interaction: discord.Interaction):
-    """Handle /apikey command - generate or regenerate API key"""
-    try:
-        user_id = str(interaction.user.id)
-        server_url = settings.public_domain
-
-        # Check if user exists
-        existing_user = await db.get_user_by_discord_id(user_id)
-        if not existing_user:
-            await interaction.response.send_message(
-                "❌ You're not registered yet. Use `/register` first.",
-                ephemeral=True
-            )
-            return
-
-        # Regenerate their key
-        new_key = await db.regenerate_api_key(user_id)
-
-        message = f"""🔑 **API Key Generated!**
-
-**Your API Key:** ||`{new_key}`||
-⚠️ Save this now - you won't see it again!
-
-**When to use this:**
-API keys are a backup for when OAuth doesn't work. The recommended way is:
-```bash
-claude mcp add --transport http discord-mcp-bot {server_url}/mcp
-```
-Then authenticate with Discord when prompted.
-
-**If you need the API key method:**
-```bash
-claude mcp add --transport http discord-mcp-bot {server_url}/mcp --header "Authorization: Bearer {new_key}"
-```
-
-*Note: Any previous API key is now invalid.*"""
-
-        await interaction.response.send_message(message, ephemeral=True)
-
-    except Exception as e:
-        logger.error(f"API key error: {e}")
-        await interaction.response.send_message(
-            "❌ Failed to generate API key.",
-            ephemeral=True
-        )
-
-
-async def handle_status(interaction: discord.Interaction):
-    """Handle /status command"""
-    try:
-        user = await db.get_user_by_discord_id(str(interaction.user.id))
-        if not user:
-            await interaction.response.send_message(
-                "❌ You're not registered yet. Use `/register` first.",
-                ephemeral=True
-            )
-            return
-
-        status_emoji = "✅" if user.is_active else "❌"
-        last_used = user.last_used.strftime("%Y-%m-%d %H:%M UTC") if user.last_used else "Never"
-
-        server_url = settings.public_domain
-        status_msg = f"""📊 **Account Status**
-
-**Status:** {status_emoji} {"Active" if user.is_active else "Inactive"}
-**Username:** {user.discord_username}
-**Created:** {user.created_at.strftime("%Y-%m-%d %H:%M UTC")}
-**Last Used:** {last_used}
-**Usage Count:** {user.usage_count} requests
-
-**Connect to Claude:**
-```bash
-claude mcp add --transport http discord-mcp-bot {server_url}/mcp
-```
-
-**Commands:**
-• `/apikey` - Get an API key (backup auth method)
-• `/status` - View this status"""
-
-        await interaction.response.send_message(status_msg, ephemeral=True)
-
-    except Exception as e:
-        logger.error(f"Status error: {e}")
-        await interaction.response.send_message(
-            "❌ Failed to get status.",
-            ephemeral=True
-        )
-
-
-async def handle_users(interaction: discord.Interaction):
-    """Handle /users command - admin only"""
-    try:
-        # Check if user has admin permissions
-        if not interaction.user.guild_permissions.administrator:
-            await interaction.response.send_message(
-                "❌ This command is only available to administrators.",
-                ephemeral=True
-            )
-            return
-
-        # Get all users from database
-        users = await db.get_all_users()
-
+    @app_commands.command(name="users", description="List users who have connected agents")
+    async def users(self, interaction: discord.Interaction):
+        users = await user_repo.list_all()
         if not users:
-            await interaction.response.send_message(
-                "No registered users found.",
-                ephemeral=True
-            )
+            await _reply(interaction, "No users yet.")
             return
+        lines = [
+            f"{'✅' if u.is_active else '❌'} <@{u.discord_user_id}> · last {u.last_used:%Y-%m-%d} · {u.usage_count or 0} req"
+            if u.last_used else
+            f"{'✅' if u.is_active else '❌'} <@{u.discord_user_id}> · never used"
+            for u in users[:25]
+        ]
+        more = f"\n*…and {len(users) - 25} more*" if len(users) > 25 else ""
+        await _reply(interaction, f"👥 **{len(users)} user(s)**\n" + "\n".join(lines) + more)
 
-        # Build user list message
-        user_lines = []
-        total_requests = 0
-        active_count = 0
+    @app_commands.command(name="disable", description="Revoke a user's access and sign out their agents")
+    async def disable(self, interaction: discord.Interaction, user: discord.User):
+        record = await user_repo.set_active(str(user.id), False)
+        if not record:
+            await _reply(interaction, f"{user.mention} has never connected.")
+            return
+        revoked = await oauth_repo.revoke_all_for_user(record.id)
+        logger.info(f"Admin {interaction.user.id} disabled user {user.id} ({revoked} tokens revoked)")
+        await _reply(interaction, f"🚫 Disabled {user.mention} and revoked {revoked} session(s).")
 
-        for user in users:
-            status_emoji = "✅" if user.is_active else "❌"
-            last_used = user.last_used.strftime("%Y-%m-%d") if user.last_used else "Never"
-            user_lines.append(
-                f"{status_emoji} **{user.discord_username}** (ID: {user.discord_user_id})\n"
-                f"   Created: {user.created_at.strftime('%Y-%m-%d')} | Last Used: {last_used} | Requests: {user.usage_count}"
-            )
-            total_requests += user.usage_count
-            if user.is_active:
-                active_count += 1
+    @app_commands.command(name="enable", description="Restore a disabled user's access")
+    async def enable(self, interaction: discord.Interaction, user: discord.User):
+        record = await user_repo.set_active(str(user.id), True)
+        if not record:
+            await _reply(interaction, f"{user.mention} has never connected.")
+            return
+        logger.info(f"Admin {interaction.user.id} enabled user {user.id}")
+        await _reply(interaction, f"✅ Enabled {user.mention}. They can log in again.")
 
-        # Split into chunks if too long (Discord limit is 2000 chars)
-        message = f"""👥 **Registered Users** ({len(users)} total, {active_count} active)
 
-{chr(10).join(user_lines[:20])}
+def register_commands(tree: app_commands.CommandTree):
+    tree.add_command(mcp)
+    tree.add_command(AdminCommands(name="mcp-admin", description="Manage MCP access (admins)"))
 
-**Total API Requests:** {total_requests}"""
-
-        if len(users) > 20:
-            message += f"\n\n*Showing first 20 of {len(users)} users*"
-
-        await interaction.response.send_message(message, ephemeral=True)
-
-    except Exception as e:
-        logger.error(f"Users command error: {e}")
-        await interaction.response.send_message(
-            "❌ Failed to retrieve user list.",
-            ephemeral=True
-        )
+    @tree.error
+    async def on_error(interaction: discord.Interaction, error: app_commands.AppCommandError):
+        if isinstance(error, app_commands.CheckFailure):
+            return  # interaction_check already replied
+        logger.error(f"Slash command error: {error}", exc_info=error)
+        if not interaction.response.is_done():
+            await _reply(interaction, "❌ Something went wrong. Please try again.")

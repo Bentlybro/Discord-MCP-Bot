@@ -1,175 +1,86 @@
 # Discord MCP Bot
 
-**A Discord bot that exposes Discord API functionality through the Model Context Protocol (MCP), allowing AI assistants like Claude Code to read and search Discord messages.**
+A hosted [Model Context Protocol](https://modelcontextprotocol.io) server that lets AI agents (Claude Code, Claude Desktop/claude.ai, Cursor, VS Code and any other remote-MCP client) read and work in your team's Discord server: read and search channels, summarise activity, post messages and files, start threads and forum posts, react, and ask questions.
 
-## Features
+Users sign in with **Discord**. There are no API keys to share. Each agent acts with the **intersection of the bot's and its user's Discord permissions**, so it can only see and do what that person already could.
 
-- **User Registration**: Discord slash commands for easy API key management (`/register`, `/regenerate`, `/status`)
-- **MCP Integration**: Full Model Context Protocol support for seamless AI assistant integration
-- **Message Reading**: Fetch recent messages from Discord channels
-- **Advanced Search**: Search messages within specific channels or across entire guilds/servers
-- **Channel Discovery**: List all accessible Discord channels
-- **Message Sending**: Send messages to Discord channels with optional reply support
-- **Interactive Conversations**: Ask questions and wait for user responses in real-time
-- **Secure Authentication**: Individual API keys per user with SHA256 hashing
-- **One-Time Key Display**: API keys shown only once at creation/regeneration for maximum security
-- **Prefixed Keys**: API keys use `dmcp-` prefix for easy identification
-- **Hosted Service Ready**: Designed for multi-user deployment with database storage
-- **MCP Protocol**: Pure Model Context Protocol interface for AI assistant integration
-- **Modular Architecture**: Clean, maintainable codebase with separated concerns
+## Connect an agent
 
-<details>
-<summary>Tech Stack</summary>
-
-- **Python 3.8+**
-- **Discord.py** - Discord API wrapper
-- **FastAPI** - Modern web framework
-- **Pydantic** - Data validation
-- **Model Context Protocol** - AI integration standard
-
-</details>
-
-<details>
-<summary>Project Structure</summary>
-
-```
-src/
-├── api/          # FastAPI routes & middleware
-├── config/       # Settings & configuration
-├── discord_bot/  # Discord bot logic
-├── mcp/          # MCP protocol handling
-└── models/       # Pydantic data models
+```bash
+claude mcp add --transport http discord https://YOUR_DOMAIN/mcp
 ```
 
-</details>
+Then run `/mcp` in Claude Code and choose **Authenticate**. Your browser opens Discord login, then a consent screen. Approve it and you're connected.
 
-## Quick Start
+- **Claude Desktop / claude.ai:** Settings → Connectors → Add custom connector → `https://YOUR_DOMAIN/mcp`
+- **Other clients:** add a remote (Streamable HTTP) MCP server at `https://YOUR_DOMAIN/mcp`. OAuth is discovered automatically.
 
-1. **Clone the repository**:
-   ```bash
-   git clone https://github.com/Bentlybro/Discord-MCP-Bot
-   cd Discord-MCP-Bot
-   ```
+In Discord, `/mcp connect` shows these instructions, `/mcp status` shows your account, and `/mcp logout` signs out every connected agent.
 
-2. **Install dependencies**:
+## Tools
+
+| Area | Tools |
+|------|-------|
+| Reading | `get_discord_messages`, `get_message_by_url`, `get_message_by_id`, `get_pinned_messages`, `get_message_context`, `trace_reply_chain` |
+| Search | `search_discord_messages`, `search_guild_messages`, `get_guild_activity_summary` |
+| Channels & threads | `list_discord_channels`, `get_channel_info`, `list_archived_threads`, `create_thread` (incl. forum posts and private threads) |
+| Posting | `send_discord_message`, `send_discord_file`, `ask_discord_question`, `edit_message`, `delete_message`, `add_reaction`, `dm_user` |
+| Members | `list_guild_users`, `list_all_users` |
+| Files | `download_attachment` |
+
+Read tools are annotated `readOnlyHint`, so clients can auto-approve them. Write tools need approval.
+
+## Security model
+
+- **Discord-only login.** OAuth 2.1 authorization server with PKCE (S256, mandatory), dynamic client registration, exact redirect-URI matching, RFC 8707 resource indicators, and RFC 9728/8414 discovery.
+- **Who can log in:** members of `ALLOWED_GUILDS` (optionally holding one of `REQUIRED_ROLE_IDS`). Membership and role are re-checked on every request, so someone who leaves the server or loses the role is cut off immediately.
+- **Anti-phishing:** web redirect URIs are limited to `ALLOWED_REDIRECT_HOSTS` (default `claude.ai`, `claude.com`). Native and loopback clients always work. After Discord login, a consent screen shows the (unverified) client name and where it will redirect. Each step is bound to the browser that started it (cookie + CSRF token).
+- **Per-user permissions** on every tool: a channel must be readable by both the bot and the user, and posting, threads, files and reactions need the user's own permission. Private threads need membership. `@everyone` and role pings only work if the user could do them.
+- **Ownership:** agents can only edit or delete messages their own user's agent posted. Moderators with Manage Messages can edit or delete any bot post.
+- **Tokens:** stored only as SHA-256 hashes. Refresh tokens rotate. Reusing an old refresh token or authorization code revokes the grant. Disabled users are rejected immediately.
+- **Abuse limits per user:** 30 posts/min, 10 DMs/hour, 10 server-wide scans/min, 2 open `ask_discord_question` waits. On top of that, per-IP limits on auth and MCP endpoints.
+- **Hardening:** security headers (CSP, frame-deny, no-referrer, HSTS), Origin validation on `/mcp`, streamed request size limits, a batch cap, periodic purge of expired OAuth rows, and no internal errors leaked to clients.
+- Every agent post carries a footer like *"Sent by Alice's agent"*.
+
+Admins can use `/mcp-admin users`, `/mcp-admin disable @user` (also revokes their sessions) and `/mcp-admin enable @user`.
+
+## Deploy
+
+1. **Discord Developer Portal**
+   - Bot → enable the **Server Members** and **Message Content** privileged intents.
+   - OAuth2 → Redirects → add `https://YOUR_DOMAIN/callback`.
+   - Invite the bot with View Channels, Read Message History, Send Messages, Send Messages in Threads, Create Public/Private Threads, Attach Files, Add Reactions, and `applications.commands`.
+2. **Configure:** `cp .env.example .env` and fill it in. `PUBLIC_DOMAIN` and `ALLOWED_GUILDS` are required. The server refuses to start without them.
+3. **Run:**
    ```bash
    pip install -r requirements.txt
-   ```
-
-3. **Configure environment**:
-   ```bash
-   cp .env.example .env
-   # Edit .env with your Discord bot token and settings
-   ```
-
-4. **Run the server**:
-   ```bash
    python main.py
    ```
+4. **Reverse proxy** (nginx, Caddy, Cloudflare Tunnel...) terminating HTTPS for `YOUR_DOMAIN` and forwarding to `API_HOST:API_PORT`. Set `FORWARDED_ALLOW_IPS` to the proxy's IP. Allow long requests (≥ 15 min read timeout) so `ask_discord_question` can wait for replies.
 
-## For Server Operators (Hosting)
+Run **one process**: short-lived login state and rate limits live in memory. SQLite (WAL mode) is the default and is plenty for a team. Point `DATABASE_URL` at Postgres if you ever need more.
 
-If you want to host this MCP server for others to use:
+## Development
 
-1. **Deploy the server** on your domain/server
-2. **Users register via Discord** - They use slash commands to get API keys
-3. **Users connect via HTTP** - Using their personal API key
+```bash
+pip install -r requirements-dev.txt
+pytest
+```
 
-## For End Users (Connecting to a Hosted Server)
+```
+main.py                  entrypoint: runs the bot + HTTP server
+src/app.py               FastAPI app factory
+src/config/              settings (.env)
+src/auth/                OAuth server: metadata, registration, authorize (Discord + consent), tokens, bearer
+src/mcp/                 transport (/mcp), protocol (JSON-RPC), registry (@tool), args
+src/mcp/tools/           one module per area: reading, search, channels, messaging, members, attachments
+src/discord_bot/         gateway client, per-user access control, formatters, slash commands
+src/database/            engine + models + repositories (users, oauth, sent_messages) + maintenance
+src/web/                 middleware (headers, CORS, rate limits), health
+```
 
-To connect to a hosted Discord MCP server:
-
-1. **Join the Discord server** where the MCP bot is running
-
-2. **Register for access** using Discord slash commands:
-   ```
-   /register
-   ```
-   The bot will send you a personal API key via DM or ephemeral message.
-
-3. **Connect to the MCP server**:
-   ```bash
-   claude mcp add --transport http discord-mcp-bot http://server-domain.com/mcp --header "Authorization: Bearer YOUR_API_KEY_FROM_DISCORD_BOT"
-   ```
-
-   Replace:
-   - `server-domain.com` with the actual server URL
-   - `YOUR_API_KEY_FROM_DISCORD_BOT` with the API key you received from the bot
-
-4. **Manage your access**:
-   - `/regenerate` - Generate a new API key (invalidates old one)
-   - `/status` - Check your account status and usage
-
-   **Important:** API keys are only shown once when created/regenerated. Save them securely!
-
-<details>
-<summary>Available Tools (MCP)</summary>
-
-- `get_discord_messages` - Fetch recent messages from a channel
-- `search_discord_messages` - Search messages in a specific channel
-- `search_guild_messages` - Search messages across an entire guild
-- `get_message_by_url` - Get a specific message by Discord URL
-- `list_discord_channels` - List all accessible channels
-- `send_discord_message` - Send messages to Discord channels (with reply support)
-- `ask_discord_question` - Send a question and wait for user responses (interactive conversations)
-- `list_guild_users` - List all real users (not bots) in a specific guild
-- `list_all_users` - List all real users (not bots) across all accessible guilds
-
-</details>
-
-<details>
-<summary>HTTP Endpoints</summary>
-
-- `GET /` - Health check and service info
-- `GET /health` - Simple health check for monitoring
-- `GET /mcp` - MCP SSE endpoint (optional, returns 405 if not implemented)
-- `POST /mcp` - **MCP protocol handler** (main interface, supports MCP 2025-03-26 spec)
-
-</details>
-
-<details>
-<summary>Configuration</summary>
-
-Set these environment variables in your `.env` file:
-
-- `DISCORD_TOKEN` - Your Discord bot token (required)
-- `ALLOWED_GUILDS` - Comma-separated guild IDs (optional - restricts to specific servers)
-- `ALLOWED_CHANNELS` - Comma-separated channel IDs (optional - restricts to specific channels)
-- `ALLOWED_ORIGINS` - Comma-separated origins for CORS (optional - restricts API access, default: all)
-- `API_HOST` - Server host (default: 0.0.0.0)
-- `API_PORT` - Server port (default: 8000)
-- `PUBLIC_DOMAIN` - Public URL for the server (default: http://API_HOST:API_PORT)
-
-**Security Note:** API keys are hashed using SHA256 before storage. Keys are only shown once at creation/regeneration.
-
-</details>
-
-<details>
-<summary>Documentation</summary>
-
-- [Setup Instructions](MCP_SETUP.md)
-- [Environment Configuration](.env.example)
-- [MCP Configuration](mcp_config.example.json)
-
-</details>
-
-<details>
-<summary>Use Cases</summary>
-
-- **AI-Powered Discord Analysis**: Let Claude Code analyze your server conversations
-- **Interactive Discord Bots**: Create AI assistants that can have real-time conversations
-- **Message Retrieval**: Programmatically access Discord message history
-- **Content Search**: Find specific discussions across channels
-- **Server Management**: Automate Discord content analysis and moderation
-- **Research & Analytics**: Extract insights from Discord communities
-- **Customer Support**: AI agents that can ask clarifying questions and respond contextually
-
-</details>
+To add a tool, write an `@tool(...)`-decorated async function in the right `src/mcp/tools/*.py` module. Look things up through `ctx.access` (never `ctx.client` directly) so permissions are enforced.
 
 ## License
 
-MIT License - see [LICENSE](LICENSE) for details.
-
----
-
-**Perfect for developers building AI-powered Discord tools and researchers analyzing Discord communities!**
+MIT

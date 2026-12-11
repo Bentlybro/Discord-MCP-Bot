@@ -1,300 +1,107 @@
-"""
-MCP Protocol Handler.
-Handles JSON-RPC requests for the Model Context Protocol.
-"""
+"""JSON-RPC 2.0 dispatcher for the Model Context Protocol (stateless, tools only)."""
+import json
 import logging
-from typing import Dict, Any, Optional
+from typing import Any, Dict, Optional
 
-from .tools import MCP_TOOLS, MCP_SERVER_INFO, MCP_PROTOCOL_VERSION, MCP_SUPPORTED_VERSIONS
+from ..web.rate_limit import RateLimiter
+from .registry import ToolContext, ToolError, all_tools, get_tool
 
 logger = logging.getLogger(__name__)
 
+SERVER_INFO = {"name": "discord-mcp-bot", "title": "Discord MCP Bot", "version": "2.0.0"}
+# Newest first; we echo the client's version if we support it, else offer the newest.
+SUPPORTED_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
 
-class MCPProtocolHandler:
-    def __init__(self, discord_bot):
-        self.discord_bot = discord_bot
+INSTRUCTIONS = (
+    "Tools for reading and posting in the team's Discord server, acting with the permissions of the "
+    "user who authenticated. Start with list_discord_channels to get channel and server IDs. For "
+    "'what happened recently', call get_guild_activity_summary first, then read specific channels. "
+    "Fetch small pages (10-25 messages) and paginate with before_message_id. Messages you send are "
+    "attributed to the user's agent; only send when the user asked you to."
+)
 
-    def _success_response(self, request_id: Any, result: Any) -> Dict[str, Any]:
-        """Build a successful JSON-RPC response"""
-        return {
-            "jsonrpc": "2.0",
-            "id": request_id,
-            "result": result
-        }
+_tool_limiter = RateLimiter()
 
-    def _error_response(self, request_id: Any, code: int, message: str) -> Dict[str, Any]:
-        """Build a JSON-RPC error response"""
-        return {
-            "jsonrpc": "2.0",
-            "id": request_id,
-            "error": {"code": code, "message": message}
-        }
+PARSE_ERROR, INVALID_REQUEST, METHOD_NOT_FOUND, INVALID_PARAMS, INTERNAL_ERROR = -32700, -32600, -32601, -32602, -32603
 
-    def _tool_result(self, request_id: Any, data: Any, is_error: bool = False) -> Dict[str, Any]:
-        """Build a tool call result response"""
-        return self._success_response(request_id, {
-            "content": [{"type": "text", "text": str(data)}],
-            "isError": is_error,
+
+def error_response(request_id: Any, code: int, message: str) -> Dict[str, Any]:
+    return {"jsonrpc": "2.0", "id": request_id, "error": {"code": code, "message": message}}
+
+
+def _result(request_id: Any, result: Any) -> Dict[str, Any]:
+    return {"jsonrpc": "2.0", "id": request_id, "result": result}
+
+
+def _tool_result(request_id: Any, payload: Any, is_error: bool = False) -> Dict[str, Any]:
+    text = payload if isinstance(payload, str) else json.dumps(payload, ensure_ascii=False, default=str)
+    return _result(request_id, {"content": [{"type": "text", "text": text}], "isError": is_error})
+
+
+async def handle_message(message: Any, ctx_factory) -> Optional[Dict[str, Any]]:
+    """
+    Handle one JSON-RPC message. Returns the response, or None for notifications.
+    `ctx_factory()` builds the ToolContext lazily (only tool calls need it).
+    """
+    if not isinstance(message, dict) or message.get("jsonrpc") != "2.0" or not isinstance(message.get("method"), str):
+        return error_response(message.get("id") if isinstance(message, dict) else None, INVALID_REQUEST, "Invalid JSON-RPC request")
+
+    method = message["method"]
+    is_notification = "id" not in message
+    request_id = message.get("id")
+    params = message.get("params") or {}
+    if not isinstance(params, dict):
+        return None if is_notification else error_response(request_id, INVALID_PARAMS, "params must be an object")
+
+    if is_notification:
+        return None  # notifications/initialized, notifications/cancelled, ...: nothing to do
+
+    if method == "initialize":
+        requested = params.get("protocolVersion")
+        return _result(request_id, {
+            "protocolVersion": requested if requested in SUPPORTED_VERSIONS else SUPPORTED_VERSIONS[0],
+            "capabilities": {"tools": {"listChanged": False}},
+            "serverInfo": SERVER_INFO,
+            "instructions": INSTRUCTIONS,
         })
+    if method == "ping":
+        return _result(request_id, {})
+    if method == "tools/list":
+        return _result(request_id, {"tools": [t.definition() for t in all_tools()]})
+    if method == "tools/call":
+        return await _call_tool(request_id, params, ctx_factory)
+    return error_response(request_id, METHOD_NOT_FOUND, f"Method not found: {method}")
 
-    @staticmethod
-    def _coerce_int(args: dict, key: str) -> int:
-        """Coerce a tool argument to int, raising ValueError with a clean message."""
-        if key not in args:
-            raise ValueError(f"Missing required parameter '{key}'")
-        try:
-            return int(args[key])
-        except (TypeError, ValueError):
-            raise ValueError(f"Parameter '{key}' must be an integer, got {args[key]!r}")
 
-    async def handle_request(self, request: Dict[str, Any], requesting_user_id: Optional[str] = None) -> Dict[str, Any]:
-        """Handle incoming MCP protocol requests"""
-        method = request.get("method")
-        request_id = request.get("id")
+async def _call_tool(request_id: Any, params: Dict[str, Any], ctx_factory) -> Dict[str, Any]:
+    name = params.get("name")
+    args = params.get("arguments") or {}
+    if not isinstance(name, str):
+        return error_response(request_id, INVALID_PARAMS, "Missing tool name")
+    if not isinstance(args, dict):
+        return error_response(request_id, INVALID_PARAMS, "arguments must be an object")
 
-        try:
-            if method == "initialize":
-                return self._handle_initialize(request, request_id)
-            elif method == "tools/list":
-                return self._handle_tools_list(request_id)
-            elif method == "tools/call":
-                return await self._handle_tools_call(request, requesting_user_id)
-            elif method == "notifications/initialized":
-                return {}  # Just acknowledge the notification
-            else:
-                logger.warning(f"Unknown method: {method}")
-                return self._error_response(request_id, -32601, f"Unknown method: {method}")
-        except Exception as e:
-            # Log full detail server-side, return generic message to the client
-            # so we don't leak stack traces or internal state.
-            logger.error(f"Error handling MCP request: {e}", exc_info=True)
-            return self._error_response(request_id, -32603, "Internal error")
+    tool = get_tool(name)
+    if tool is None:
+        return error_response(request_id, INVALID_PARAMS, f"Unknown tool: {name}")
 
-    def _handle_initialize(self, request: Dict[str, Any], request_id: Any) -> Dict[str, Any]:
-        """Handle MCP initialize request.
+    ctx: ToolContext = ctx_factory()
+    unknown = set(args) - set(tool.input_schema["properties"])
+    if unknown:
+        return _tool_result(request_id, f"Unknown argument(s) for {name}: {', '.join(sorted(unknown))}", is_error=True)
 
-        Per spec: if the client requests a version we support, echo it back.
-        Otherwise return the latest version we support.
-        """
-        requested = None
-        params = request.get("params")
-        if isinstance(params, dict):
-            requested = params.get("protocolVersion")
+    if tool.rate_limit:
+        bucket, calls, seconds = tool.rate_limit
+        if not _tool_limiter.allow(bucket, ctx.discord_user_id, calls, seconds):
+            return _tool_result(
+                request_id, f"Rate limit: at most {calls} '{bucket}' calls per {seconds}s. Wait and retry.", is_error=True
+            )
 
-        if requested in MCP_SUPPORTED_VERSIONS:
-            negotiated = requested
-        else:
-            negotiated = MCP_PROTOCOL_VERSION
-
-        return self._success_response(request_id, {
-            "protocolVersion": negotiated,
-            "capabilities": {"tools": {}},
-            "serverInfo": MCP_SERVER_INFO,
-            "instructions": (
-                "Discord MCP server. Call list_discord_channels first to discover "
-                "channel IDs before reading messages. For server-wide activity, "
-                "start with get_guild_activity_summary."
-            ),
-        })
-
-    def _handle_tools_list(self, request_id: Any) -> Dict[str, Any]:
-        """Handle MCP tools/list request"""
-        return self._success_response(request_id, {"tools": MCP_TOOLS})
-
-    async def _handle_tools_call(self, request: Dict[str, Any], requesting_user_id: Optional[str] = None) -> Dict[str, Any]:
-        """Handle MCP tools/call request.
-
-        Tool-execution errors are returned as tool results with isError=true
-        (per MCP spec) rather than JSON-RPC protocol errors, so the model can
-        see and react to them.
-        """
-        request_id = request.get("id")
-        try:
-            tool_name = request["params"]["name"]
-        except (KeyError, TypeError):
-            return self._error_response(request_id, -32602, "Missing tool name")
-        args = request["params"].get("arguments", {}) or {}
-        logger.info(f"Tool call: {tool_name}")
-
-        handler = self._get_tool_handler(tool_name)
-        if handler is None:
-            return self._tool_result(request_id, f"Unknown tool: {tool_name}", is_error=True)
-
-        try:
-            result = await handler(args, requesting_user_id)
-            return self._tool_result(request_id, result)
-        except ValueError as e:
-            # Bad arguments — surface to the model as a tool error so it can retry.
-            return self._tool_result(request_id, str(e), is_error=True)
-        except Exception as e:
-            logger.error(f"Tool '{tool_name}' failed: {e}", exc_info=True)
-            return self._tool_result(request_id, "Tool execution failed", is_error=True)
-
-    def _get_tool_handler(self, tool_name: str):
-        """Get the handler function for a tool"""
-        handlers = {
-            # Message reading
-            "get_discord_messages": self._handle_get_messages,
-            "search_discord_messages": self._handle_search_messages,
-            "search_guild_messages": self._handle_search_guild_messages,
-            "get_guild_activity_summary": self._handle_get_guild_activity_summary,
-            "get_message_by_url": self._handle_get_message_by_url,
-            "get_message_by_id": self._handle_get_message_by_id,
-            "get_pinned_messages": self._handle_get_pinned_messages,
-            "get_message_context": self._handle_get_message_context,
-            "trace_reply_chain": self._handle_trace_reply_chain,
-            # Message actions
-            "send_discord_message": self._handle_send_message,
-            "send_discord_file": self._handle_send_file,
-            "ask_discord_question": self._handle_ask_question,
-            "edit_message": self._handle_edit_message,
-            "delete_message": self._handle_delete_message,
-            "dm_user": self._handle_dm_user,
-            # Channels & threads
-            "list_discord_channels": self._handle_list_channels,
-            "get_channel_info": self._handle_get_channel_info,
-            "create_thread": self._handle_create_thread,
-            # Users
-            "list_guild_users": self._handle_list_guild_users,
-            "list_all_users": self._handle_list_all_users,
-            # Attachments
-            "download_attachment": self._handle_download_attachment,
-        }
-        return handlers.get(tool_name)
-
-    # Tool handlers
-    async def _handle_get_messages(self, args: dict, user_id: str):
-        return await self.discord_bot.get_messages(
-            self._coerce_int(args, "channel_id"),
-            args.get("limit", 10),
-            args.get("before_message_id")
-        )
-
-    async def _handle_search_messages(self, args: dict, user_id: str):
-        return await self.discord_bot.search_messages(
-            self._coerce_int(args, "channel_id"),
-            args["query"],
-            args.get("limit", 10)
-        )
-
-    async def _handle_search_guild_messages(self, args: dict, user_id: str):
-        return await self.discord_bot.search_guild_messages(
-            self._coerce_int(args, "guild_id"),
-            args["query"],
-            args.get("limit", 50)
-        )
-
-    async def _handle_get_guild_activity_summary(self, args: dict, user_id: str):
-        return await self.discord_bot.get_guild_activity_summary(
-            self._coerce_int(args, "guild_id"),
-            args.get("hours", 24)
-        )
-
-    async def _handle_get_message_by_url(self, args: dict, user_id: str):
-        return await self.discord_bot.get_message_by_url(args["message_url"])
-
-    async def _handle_get_message_by_id(self, args: dict, user_id: str):
-        return await self.discord_bot.get_message_by_id(
-            self._coerce_int(args, "channel_id"),
-            args["message_id"]
-        )
-
-    async def _handle_trace_reply_chain(self, args: dict, user_id: str):
-        return await self.discord_bot.trace_reply_chain(
-            self._coerce_int(args, "channel_id"),
-            args["message_id"],
-            args.get("max_depth", 20)
-        )
-
-    async def _handle_list_channels(self, args: dict, user_id: str):
-        return self.discord_bot.list_channels()
-
-    async def _handle_get_channel_info(self, args: dict, user_id: str):
-        return self.discord_bot.get_channel_info(self._coerce_int(args, "channel_id"))
-
-    async def _handle_send_message(self, args: dict, user_id: str):
-        return await self.discord_bot.send_message(
-            self._coerce_int(args, "channel_id"),
-            args["content"],
-            args.get("reply_to_message_id"),
-            user_id
-        )
-
-    async def _handle_send_file(self, args: dict, user_id: str):
-        return await self.discord_bot.send_file(
-            self._coerce_int(args, "channel_id"),
-            args["filename"],
-            args["file_content"],
-            args.get("content"),
-            args.get("reply_to_message_id"),
-            user_id,
-            args.get("is_base64", False)
-        )
-
-    async def _handle_ask_question(self, args: dict, user_id: str):
-        return await self.discord_bot.wait_for_reply(
-            self._coerce_int(args, "channel_id"),
-            args["question"],
-            args.get("timeout", 300),
-            args.get("target_user_id"),
-            user_id
-        )
-
-    async def _handle_list_guild_users(self, args: dict, user_id: str):
-        return await self.discord_bot.list_guild_users(
-            self._coerce_int(args, "guild_id"),
-            args.get("include_bots", False)
-        )
-
-    async def _handle_list_all_users(self, args: dict, user_id: str):
-        return await self.discord_bot.list_all_accessible_users(
-            args.get("include_bots", False)
-        )
-
-    async def _handle_get_pinned_messages(self, args: dict, user_id: str):
-        return await self.discord_bot.get_pinned_messages(
-            self._coerce_int(args, "channel_id")
-        )
-
-    async def _handle_get_message_context(self, args: dict, user_id: str):
-        return await self.discord_bot.get_message_context(
-            self._coerce_int(args, "channel_id"),
-            args["message_id"],
-            args.get("before_count", 5),
-            args.get("after_count", 5)
-        )
-
-    async def _handle_edit_message(self, args: dict, user_id: str):
-        return await self.discord_bot.edit_message(
-            self._coerce_int(args, "channel_id"),
-            args["message_id"],
-            args["new_content"]
-        )
-
-    async def _handle_delete_message(self, args: dict, user_id: str):
-        return await self.discord_bot.delete_message(
-            self._coerce_int(args, "channel_id"),
-            args["message_id"]
-        )
-
-    async def _handle_create_thread(self, args: dict, user_id: str):
-        return await self.discord_bot.create_thread(
-            self._coerce_int(args, "channel_id"),
-            args["name"],
-            args.get("message_id"),
-            args.get("auto_archive_duration", 1440)
-        )
-
-    async def _handle_dm_user(self, args: dict, user_id: str):
-        return await self.discord_bot.dm_user(
-            args["user_id"],
-            args["content"],
-            user_id
-        )
-
-    async def _handle_download_attachment(self, args: dict, user_id: str):
-        return await self.discord_bot.download_attachment(
-            self._coerce_int(args, "channel_id"),
-            args["message_id"],
-            args.get("attachment_index", 0)
-        )
+    logger.info(f"Tool call: {name} by user {ctx.discord_user_id}")
+    try:
+        return _tool_result(request_id, await tool.handler(ctx, args))
+    except ToolError as e:
+        return _tool_result(request_id, str(e), is_error=True)
+    except Exception as e:  # never leak internals to the client
+        logger.error(f"Tool {name} failed: {e}", exc_info=True)
+        return _tool_result(request_id, f"{name} failed due to an internal error", is_error=True)

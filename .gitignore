@@ -22,3 +22,8 @@ discord_mcp.db
 # OS
 .DS_Store
 Thumbs.db
+
+# Virtualenvs / tooling
+.venv/
+venv/
+.pytest_cache/
